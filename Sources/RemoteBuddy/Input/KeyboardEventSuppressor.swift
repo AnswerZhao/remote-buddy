@@ -69,7 +69,14 @@ final class KeyboardEventSuppressor {
     }
 
     private func expireHeldEvents(at now: TimeInterval) {
-        for event in heldUntil.compactMap({ $0.value <= now ? $0.key : nil }) {
+        guard !heldUntil.isEmpty else { return }
+        var expired: [RemoteNativeEvent]?
+        for (event, deadline) in heldUntil where deadline <= now {
+            if expired == nil { expired = [] }
+            expired!.append(event)
+        }
+        guard let expired else { return }
+        for event in expired {
             heldEventCounts.removeValue(forKey: event)
             heldUntil.removeValue(forKey: event)
             suppressedDowns.remove(event)
@@ -341,9 +348,13 @@ final class KeyboardEventSuppressor {
         }
         guard let descriptor = descriptor(type: type, event: event) else { return false }
 
+        lock.lock()
+        if pendingEvents.isEmpty && heldUntil.isEmpty && suppressedDowns.isEmpty && heldEventCounts.isEmpty {
+            lock.unlock()
+            return false
+        }
         let now = uptime()
         let isRepeat = descriptor.edge == .down && descriptor.isAutorepeat
-        lock.lock()
         // A continuing native repeat is evidence that the same mapped hold is alive.
         // Keep expiry for lost releases, but do not expire an actively repeating hold.
         if isRepeat, (heldEventCounts[descriptor.event] ?? 0) > 0,
@@ -351,7 +362,9 @@ final class KeyboardEventSuppressor {
             heldUntil[descriptor.event] = now + 30
         }
         expireHeldEvents(at: now)
-        pendingEvents.removeAll { $0.expiresAt <= now }
+        if !pendingEvents.isEmpty {
+            pendingEvents.removeAll { $0.expiresAt <= now }
+        }
         if let matchIndex = pendingEvents.firstIndex(where: {
             $0.event == descriptor.event && $0.edge == descriptor.edge
         }) {
