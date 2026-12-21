@@ -46,10 +46,11 @@ final class AppLogger: @unchecked Sendable {
     private static let diagnosticLogLineLimit = 300
     private static let initialReopenBackoff: TimeInterval = 1
     private static let maximumReopenBackoff: TimeInterval = 60
+    private static let writeBufferFlushThreshold = 16 * 1_024
+    private static let writeBufferFlushInterval: TimeInterval = 0.25
 
     private let queue = DispatchQueue(label: "RemoteBuddy.logger")
     private let enabledLock: OSAllocatedUnfairLock<Bool>
-    private let formatter: ISO8601DateFormatter
     private let metadata: Metadata
     private let maximumFileSize: UInt64
     private let archiveCount: Int
@@ -67,6 +68,8 @@ final class AppLogger: @unchecked Sendable {
     private var nextSequence: UInt64 = 0
     private var recentRecords: [String] = []
     private var nextRecentRecordIndex = 0
+    private var pendingWriteBytes: [UInt8] = []
+    private var pendingFlushWorkItem: DispatchWorkItem?
 
     static func defaultLogDirectory(libraries: [URL], home: URL) -> URL {
         let library = libraries.first ?? home.appendingPathComponent("Library", isDirectory: true)
@@ -90,7 +93,8 @@ final class AppLogger: @unchecked Sendable {
             ),
             metadata: .current(),
             fileManager: fileManager,
-            isEnabled: loggingEnabled
+            isEnabled: loggingEnabled,
+            deferSessionOpen: true
         )
     }
 
@@ -103,7 +107,8 @@ final class AppLogger: @unchecked Sendable {
         retirementHandler: RetirementHandler? = nil,
         now: @escaping () -> Date = Date.init,
         reportFailure: ((String) -> Void)? = nil,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        deferSessionOpen: Bool = false
     ) {
         self.logURL = logURL
         self.enabledLock = OSAllocatedUnfairLock(initialState: isEnabled)
@@ -121,13 +126,15 @@ final class AppLogger: @unchecked Sendable {
             Self.systemLogger.error("\(message, privacy: .public)")
         }
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        self.formatter = formatter
-
         guard isEnabled else { return }
-        openSessionIfNeeded()
+        if deferSessionOpen {
+            queue.async { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.openSessionIfNeeded()
+            }
+        } else {
+            openSessionIfNeeded()
+        }
     }
 
     /// Enables or disables local file logging at runtime without requiring a restart.
@@ -140,10 +147,12 @@ final class AppLogger: @unchecked Sendable {
                 openSessionIfNeeded()
                 enabledLock.withLock { $0 = true }
                 appendRecord(message: "LOGS enabled_by_user", date: now())
+                flushPendingWrites()
             } else {
                 if sessionDescriptor >= 0, !fileLoggingStopped {
                     appendRecord(message: "LOGS disabled_by_user", date: now())
                 }
+                flushPendingWrites()
                 enabledLock.withLock { $0 = false }
                 closeSessionDescriptor()
             }
@@ -226,6 +235,12 @@ final class AppLogger: @unchecked Sendable {
     }
 
     deinit {
+        pendingFlushWorkItem?.cancel()
+        pendingFlushWorkItem = nil
+        if !pendingWriteBytes.isEmpty, sessionDescriptor >= 0 {
+            try? appendAtomically(pendingWriteBytes)
+            pendingWriteBytes.removeAll(keepingCapacity: false)
+        }
         if sessionDescriptor >= 0 { _ = Darwin.close(sessionDescriptor) }
     }
 
@@ -296,7 +311,9 @@ final class AppLogger: @unchecked Sendable {
 
     func flush() {
         dispatchPrecondition(condition: .notOnQueue(queue))
-        queue.sync {}
+        queue.sync {
+            flushPendingWrites()
+        }
     }
 
     func appendingRecentLog(to summary: String) -> String {
@@ -365,6 +382,7 @@ final class AppLogger: @unchecked Sendable {
         queue.sync {
             guard isEnabled else { return }
             appendRecord(message: message, date: date)
+            flushPendingWrites()
         }
     }
 
@@ -447,15 +465,80 @@ final class AppLogger: @unchecked Sendable {
     }
 
     static func stableToken(_ value: String) -> String {
-        let token = String(value.unicodeScalars.map { scalar -> Character in
-            switch scalar.value {
-            case 48 ... 57, 65 ... 90, 97 ... 122, 45, 46, 95:
-                return Character(String(scalar))
-            default:
-                return "_"
+        guard !value.isEmpty else { return "unknown" }
+        var needsRewrite = false
+        for byte in value.utf8 {
+            let valid = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122) || byte == 45 || byte == 46 || byte == 95
+            if !valid {
+                needsRewrite = true
+                break
             }
-        })
-        return token.isEmpty ? "unknown" : token
+        }
+        if !needsRewrite { return value }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(value.utf8.count)
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if (v >= 48 && v <= 57) || (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122) || v == 45 || v == 46 || v == 95
+            {
+                bytes.append(UInt8(v))
+            } else {
+                bytes.append(UInt8(ascii: "_"))
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func formatISO8601UTC(_ date: Date) -> String {
+        let interval = date.timeIntervalSince1970
+        let wholeSeconds = floor(interval)
+        var milliseconds = Int(((interval - wholeSeconds) * 1_000).rounded())
+        var seconds = time_t(wholeSeconds)
+        if milliseconds >= 1_000 {
+            milliseconds -= 1_000
+            seconds += 1
+        } else if milliseconds < 0 {
+            milliseconds += 1_000
+            seconds -= 1
+        }
+        var tmValue = tm()
+        gmtime_r(&seconds, &tmValue)
+        let year = Int(tmValue.tm_year) + 1900
+        let month = Int(tmValue.tm_mon) + 1
+        let day = Int(tmValue.tm_mday)
+        let hour = Int(tmValue.tm_hour)
+        let minute = Int(tmValue.tm_min)
+        let second = Int(tmValue.tm_sec)
+        let z = UInt8(ascii: "0")
+        let bytes: [UInt8] = [
+            z &+ UInt8((year / 1000) % 10),
+            z &+ UInt8((year / 100) % 10),
+            z &+ UInt8((year / 10) % 10),
+            z &+ UInt8(year % 10),
+            UInt8(ascii: "-"),
+            z &+ UInt8(month / 10),
+            z &+ UInt8(month % 10),
+            UInt8(ascii: "-"),
+            z &+ UInt8(day / 10),
+            z &+ UInt8(day % 10),
+            UInt8(ascii: "T"),
+            z &+ UInt8(hour / 10),
+            z &+ UInt8(hour % 10),
+            UInt8(ascii: ":"),
+            z &+ UInt8(minute / 10),
+            z &+ UInt8(minute % 10),
+            UInt8(ascii: ":"),
+            z &+ UInt8(second / 10),
+            z &+ UInt8(second % 10),
+            UInt8(ascii: "."),
+            z &+ UInt8(milliseconds / 100),
+            z &+ UInt8((milliseconds / 10) % 10),
+            z &+ UInt8(milliseconds % 10),
+            UInt8(ascii: "Z"),
+        ]
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private func appendRecord(message: String, date: Date) {
@@ -468,20 +551,28 @@ final class AppLogger: @unchecked Sendable {
         }
         do {
             let sequence = nextSequence
-            let line = "\(formatter.string(from: date)) pid=\(metadata.processID) " +
+            let line = "\(Self.formatISO8601UTC(date)) pid=\(metadata.processID) " +
                 "ver=\(metadata.version) build=\(metadata.build) seq=\(sequence) " +
                 "\(Self.singleLine(message))\n"
-            let record = Data(line.utf8)
-            guard UInt64(record.count) + UInt64(Self.fileHeader.count) <= maximumFileSize else {
+            let recordCount = UInt64(line.utf8.count)
+            guard recordCount + UInt64(Self.fileHeader.count) <= maximumFileSize else {
                 if !oversizedRecordWasReported { reportFailure("log_record_too_large") }
                 oversizedRecordWasReported = true
                 return
             }
             oversizedRecordWasReported = false
-            if sessionSize + UInt64(record.count) > maximumFileSize {
-                try withExclusiveLogLock { try rotateCurrentSession(at: date) }
+            if sessionSize + UInt64(pendingWriteBytes.count) + recordCount > maximumFileSize {
+                flushPendingWrites()
+                if sessionSize + recordCount > maximumFileSize {
+                    try withExclusiveLogLock { try rotateCurrentSession(at: date) }
+                }
             }
-            try appendAtomically(record)
+            pendingWriteBytes.append(contentsOf: line.utf8)
+            if pendingWriteBytes.count >= Self.writeBufferFlushThreshold {
+                flushPendingWrites()
+            } else {
+                scheduleBufferedFlush()
+            }
             if recentRecords.count < Self.diagnosticLogLineLimit {
                 recentRecords.append(line)
             } else {
@@ -490,6 +581,34 @@ final class AppLogger: @unchecked Sendable {
             }
             nextSequence += 1
         } catch {
+            diagnose("log_write_failed", error: error)
+        }
+    }
+
+    private func scheduleBufferedFlush() {
+        guard pendingFlushWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFlushWorkItem = nil
+            self.flushPendingWrites()
+        }
+        pendingFlushWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + Self.writeBufferFlushInterval, execute: workItem)
+    }
+
+    private func flushPendingWrites() {
+        pendingFlushWorkItem?.cancel()
+        pendingFlushWorkItem = nil
+        guard !pendingWriteBytes.isEmpty else { return }
+        guard !fileLoggingStopped, sessionDescriptor >= 0 else {
+            pendingWriteBytes.removeAll(keepingCapacity: true)
+            return
+        }
+        do {
+            try appendAtomically(pendingWriteBytes)
+            pendingWriteBytes.removeAll(keepingCapacity: true)
+        } catch {
+            pendingWriteBytes.removeAll(keepingCapacity: true)
             diagnose("log_write_failed", error: error)
         }
     }
@@ -605,27 +724,38 @@ final class AppLogger: @unchecked Sendable {
     }
 
     private func appendAtomically(_ data: Data) throws {
+        try data.withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            try appendBytesAtomically(baseAddress, count: buffer.count)
+        }
+    }
+
+    private func appendAtomically(_ bytes: [UInt8]) throws {
+        try bytes.withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            try appendBytesAtomically(baseAddress, count: buffer.count)
+        }
+    }
+
+    private func appendBytesAtomically(_ baseAddress: UnsafeRawPointer, count: Int) throws {
         let descriptor = sessionDescriptor
         guard descriptor >= 0 else { throw POSIXError(.EBADF) }
 
-        try data.withUnsafeBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else { return }
-            var offset = 0
-            while offset < buffer.count {
-                let written = Darwin.write(
-                    descriptor,
-                    baseAddress.advanced(by: offset),
-                    buffer.count - offset
-                )
-                if written > 0 {
-                    offset += written
-                    sessionSize += UInt64(written)
-                    continue
-                }
-                let errorCode = written == 0 ? EIO : errno
-                if errorCode == EINTR { continue }
-                throw POSIXError(POSIXErrorCode(rawValue: errorCode) ?? .EIO)
+        var offset = 0
+        while offset < count {
+            let written = Darwin.write(
+                descriptor,
+                baseAddress.advanced(by: offset),
+                count - offset
+            )
+            if written > 0 {
+                offset += written
+                sessionSize += UInt64(written)
+                continue
             }
+            let errorCode = written == 0 ? EIO : errno
+            if errorCode == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errorCode) ?? .EIO)
         }
     }
 
@@ -660,15 +790,40 @@ final class AppLogger: @unchecked Sendable {
     }
 
     private static func singleLine(_ message: String) -> String {
-        let collapsed = String(message.unicodeScalars.map { scalar in
+        var needsScalarCheck = false
+        for byte in message.utf8 {
+            if byte < 0x20 || byte == 0x7F || byte >= 0x80 {
+                needsScalarCheck = true
+                break
+            }
+        }
+        if !needsScalarCheck {
+            return message
+        }
+        var hasControlOrNewline = false
+        for scalar in message.unicodeScalars {
             if CharacterSet.controlCharacters.contains(scalar) ||
                 CharacterSet.newlines.contains(scalar)
             {
-                return " "
+                hasControlOrNewline = true
+                break
             }
-            return Character(String(scalar))
-        })
-        return collapsed
+        }
+        if !hasControlOrNewline {
+            return message
+        }
+        var result = ""
+        result.reserveCapacity(message.utf8.count)
+        for scalar in message.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) ||
+                CharacterSet.newlines.contains(scalar)
+            {
+                result.append(" ")
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
     private static func dayIdentifier(_ date: Date) -> String {
