@@ -197,36 +197,61 @@ extension BluetoothRemoteBridge {
     }
 
     func scheduleAudioStallWatchdog() {
-        cancelAudioStallWatchdog()
         guard let timeout = audioStallTimeout,
               timeout > 0,
               streaming,
               !microphoneClosePending,
               streamStopWatchdog == nil,
               let generation = currentGeneration()
-        else { return }
+        else {
+            cancelAudioStallWatchdog()
+            return
+        }
+        lastAudioPacketAt = nowUptime()
+        guard audioStallWatchdog == nil else { return }
+        armAudioStallWatchdog(delay: timeout, timeout: timeout, generation: generation, session: sessionID)
+    }
+
+    private func armAudioStallWatchdog(
+        delay: TimeInterval,
+        timeout: TimeInterval,
+        generation: UInt64,
+        session: UInt8
+    ) {
         let token = UUID()
-        let expectedSession = sessionID
         audioStallWatchdogToken = token
-        audioStallWatchdog = scheduleMicrophoneClose(timeout) { [weak self] in
+        audioStallWatchdog = scheduleMicrophoneClose(delay) { [weak self] in
             guard let self,
                   self.audioStallWatchdogToken == token,
                   self.currentGeneration() == generation,
                   self.streaming,
-                  self.sessionID == expectedSession,
+                  self.sessionID == session,
                   !self.microphoneClosePending,
                   self.streamStopWatchdog == nil
             else { return }
+            let now = self.nowUptime()
+            if let lastPacket = self.lastAudioPacketAt {
+                let remaining = timeout - (now - lastPacket)
+                if remaining > 0.01 {
+                    self.armAudioStallWatchdog(
+                        delay: remaining,
+                        timeout: timeout,
+                        generation: generation,
+                        session: session
+                    )
+                    return
+                }
+            }
             self.cancelAudioStallWatchdog()
             let elapsedMilliseconds: Int
             if let startedAt = self.lastVoiceStartAt {
-                elapsedMilliseconds = max(0, Int(((self.nowUptime() - startedAt) * 1_000).rounded()))
+                elapsedMilliseconds = max(0, Int(((now - startedAt) * 1_000).rounded()))
             } else {
                 elapsedMilliseconds = 0
             }
             let audioPackets = self.streamAudioPacketCount
             AppLogger.shared.write(
-                "ATVV AUDIO stall_timeout session=\(expectedSession) timeout_s=\(Int(timeout.rounded())) " +
+                "ATVV AUDIO stall_timeout session=\(session) timeout_s=\(Int(timeout.rounded())) " +
                     "elapsed_ms=\(elapsedMilliseconds) audio_packets=\(audioPackets)"
             )
             _ = self.requestMicrophoneClose()
@@ -238,6 +263,7 @@ extension BluetoothRemoteBridge {
         audioStallWatchdogToken = nil
         audioStallWatchdog?.cancel()
         audioStallWatchdog = nil
+        lastAudioPacketAt = nil
     }
 
     func scheduleMicrophoneCloseWatchdog(for session: UInt8) {

@@ -245,6 +245,7 @@ final class BluetoothRemoteBridge: NSObject {
     var audioStallTimeout: TimeInterval? = defaultAudioStallTimeout
     var audioStallWatchdog: ScheduledOperation?
     var audioStallWatchdogToken: UUID?
+    var lastAudioPacketAt: TimeInterval?
     var streamAudioPacketCount = 0
     var microphoneCloseWatchdog: ScheduledOperation?
     let scheduleMicrophoneClose: OperationScheduler
