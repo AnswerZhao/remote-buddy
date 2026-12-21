@@ -63,7 +63,11 @@ extension KeyboardInjector {
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
         let maxTicks = 50 // 50 * 120ms = 6.0s window for cloud ASR paste completion
-        timer.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(120))
+        timer.schedule(
+            deadline: .now() + .milliseconds(120),
+            repeating: .milliseconds(120),
+            leeway: .milliseconds(50)
+        )
         timer.setEventHandler {
             let owned = currentSyntheticOwnedModifiers()
             let rawFlags = CGEventSource.flagsState(.hidSystemState)
