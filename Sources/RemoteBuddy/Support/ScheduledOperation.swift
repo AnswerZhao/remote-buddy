@@ -35,6 +35,7 @@ struct ScheduledOperation: Sendable {
                           operation: @escaping () -> Void) -> ScheduledOperation {
         let pending = PendingOperation(operation)
         let item = DispatchWorkItem { pending.perform() }
+        pending.attach(item)
         enqueue(delay, item)
         return ScheduledOperation {
             pending.cancel()
@@ -42,22 +43,36 @@ struct ScheduledOperation: Sendable {
     }
 }
 
-/// Owns the callback without capturing its DispatchWorkItem. Clearing it on both
-/// terminal paths also releases captured objects when the task handle is retained.
-// Only the locked callback slot crosses queues. Execution stays on the enqueueing
-// scheduler's queue; cancelling clears the slot without invoking its callback.
+/// Clears both callback and work item on terminal paths so cancelled timers
+/// do not wake their queue and captured objects are released immediately.
+// Only the locked slots cross queues. Execution stays on the enqueueing
+// scheduler's queue; cancelling clears the slot and cancels the work item.
 private final class PendingOperation: @unchecked Sendable {
     private let lock = NSLock()
     private var operation: (() -> Void)?
+    private weak var workItem: DispatchWorkItem?
 
     init(_ operation: @escaping () -> Void) {
         self.operation = operation
+    }
+
+    func attach(_ item: DispatchWorkItem) {
+        lock.lock()
+        if operation != nil {
+            workItem = item
+        } else {
+            lock.unlock()
+            item.cancel()
+            return
+        }
+        lock.unlock()
     }
 
     func perform() {
         lock.lock()
         let operation = self.operation
         self.operation = nil
+        self.workItem = nil
         lock.unlock()
         operation?()
     }
@@ -65,8 +80,11 @@ private final class PendingOperation: @unchecked Sendable {
     func cancel() {
         lock.lock()
         let cancelledOperation = operation
+        let cancelledItem = workItem
         operation = nil
+        workItem = nil
         lock.unlock()
+        cancelledItem?.cancel()
         withExtendedLifetime(cancelledOperation) {}
     }
 }
