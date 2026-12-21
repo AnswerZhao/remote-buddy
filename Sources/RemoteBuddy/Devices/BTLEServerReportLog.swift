@@ -135,8 +135,12 @@ enum BTLEServerReportLog {
 
     /// Parses one `log stream --style ndjson` line from `com.apple.bluetooth`.
     static func parse(ndjsonLine: String) -> Line? {
-        guard let raw = ndjsonLine.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+        guard let raw = ndjsonLine.data(using: .utf8) else { return nil }
+        return parse(ndjsonData: raw)
+    }
+
+    static func parse(ndjsonData raw: Data) -> Line? {
+        guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               (object["subsystem"] as? String) == "com.apple.bluetooth",
               let message = object["eventMessage"] as? String,
               let timestampText = object["timestamp"] as? String,
@@ -205,18 +209,30 @@ enum BTLEServerReportLog {
         private var lastUnattributedReportAt: TimeInterval?
 
         private mutating func pruneExpired(before timestamp: TimeInterval, peripherals: Set<UUID>) {
-            pendingIndications.removeAll { timestamp - $0.timestamp > BTLEServerReportLog.attributionWindow }
-            lastActivityByPeripheral = lastActivityByPeripheral.filter {
-                abs(timestamp - $0.value) <= BTLEServerReportLog.attributionWindow
+            if !pendingIndications.isEmpty {
+                pendingIndications.removeAll { timestamp - $0.timestamp > BTLEServerReportLog.attributionWindow }
+            }
+            if !lastActivityByPeripheral.isEmpty,
+               lastActivityByPeripheral.contains(where: { abs(timestamp - $0.value) > BTLEServerReportLog.attributionWindow }) {
+                lastActivityByPeripheral = lastActivityByPeripheral.filter {
+                    abs(timestamp - $0.value) <= BTLEServerReportLog.attributionWindow
+                }
             }
             if let lastUnattributedReportAt,
                abs(timestamp - lastUnattributedReportAt) > BTLEServerReportLog.attributionWindow {
                 self.lastUnattributedReportAt = nil
             }
-            heldByPeripheral = heldByPeripheral.filter { peripheral, held in
-                peripherals.contains(peripheral) &&
-                    timestamp >= held.pressedAt &&
-                    timestamp - held.pressedAt <= Self.maxMissingDispatchReleaseWindow
+            if !heldByPeripheral.isEmpty,
+               heldByPeripheral.contains(where: { peripheral, held in
+                   !peripherals.contains(peripheral) ||
+                       timestamp < held.pressedAt ||
+                       timestamp - held.pressedAt > Self.maxMissingDispatchReleaseWindow
+               }) {
+                heldByPeripheral = heldByPeripheral.filter { peripheral, held in
+                    peripherals.contains(peripheral) &&
+                        timestamp >= held.pressedAt &&
+                        timestamp - held.pressedAt <= Self.maxMissingDispatchReleaseWindow
+                }
             }
         }
 
@@ -454,14 +470,23 @@ enum BTLEServerReportLog {
             if !remaining.isEmpty {
                 buffer.append(contentsOf: remaining)
             }
-            while shouldContinue(), let newline = buffer.firstIndex(of: 0x0A) {
-                let lineData = buffer[buffer.startIndex..<newline]
-                buffer.removeSubrange(buffer.startIndex...newline)
-                guard lineData.count <= Self.maxLineBytes else {
+            var cursor = buffer.startIndex
+            while shouldContinue(),
+                  cursor < buffer.endIndex,
+                  let newline = buffer[cursor...].firstIndex(of: 0x0A) {
+                let lineLength = buffer.distance(from: cursor, to: newline)
+                let slice = buffer[cursor..<newline]
+                cursor = buffer.index(after: newline)
+                guard lineLength <= Self.maxLineBytes else {
                     onTruncated()
                     continue
                 }
-                onLine(Data(lineData))
+                onLine(Data(slice))
+            }
+            if cursor == buffer.endIndex {
+                buffer.removeAll(keepingCapacity: true)
+            } else if cursor > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<cursor)
             }
             if buffer.count > Self.maxLineBytes {
                 buffer.removeAll(keepingCapacity: false)
@@ -740,8 +765,7 @@ final class BTLEServerReportLogSource: @unchecked Sendable {
             shouldContinue: { state.withLock { $0.id == streamID } },
             onTruncated: { diagnosticLogger("HID BTLE_LOG line_truncated") },
             onLine: { lineData in
-                guard let line = String(data: lineData, encoding: .utf8),
-                      let parsed = BTLEServerReportLog.parse(ndjsonLine: line)
+                guard let parsed = BTLEServerReportLog.parse(ndjsonData: lineData)
                 else { return }
                 let targets = targetPeripherals.withLock { $0 }
                 guard let event = attributor.accept(parsed, peripherals: targets, onDrop: { reason, report in
