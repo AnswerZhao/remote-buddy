@@ -5,21 +5,49 @@ import Darwin
 import Foundation
 
 extension KeyboardInjector {
+    private static let sensitiveAccessibilityTerms: [String] = [
+        "password", "passcode", "secret", "api key", "apikey", "token", "credit card",
+        "密码", "口令", "密钥", "令牌", "银行卡", "借记卡", "信用卡",
+    ]
+
+    private static let integratedScanLeafRoles: Set<String> = [
+        "AXStaticText", "AXImage", "AXListMarker", "AXButton", "AXPopUpButton",
+        "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXSlider",
+        "AXProgressIndicator",
+    ]
+
+    private static let applicationWindowAttributeKeys: [String] = [
+        kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXWindowsAttribute,
+    ]
+
+    private static let semanticTextAttributeKeys: [String] = [
+        kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXHelpAttribute, kAXPlaceholderValueAttribute,
+    ]
+
     static func containsSensitiveAccessibilityTerms(_ value: String) -> Bool {
         let value = value.lowercased()
-        let terms = [
-            "password", "passcode", "secret", "api key", "apikey", "token", "credit card",
-            "密码", "口令", "密钥", "令牌", "银行卡", "借记卡", "信用卡",
-        ]
-        return terms.contains(where: value.contains)
+        return sensitiveAccessibilityTerms.contains(where: value.contains)
     }
 
     static func applicationWindows(_ applicationElement: AXUIElement) -> [AXUIElement] {
+        let attributes = AccessibilityMessaging.attributes(
+            applicationElement,
+            keys: applicationWindowAttributeKeys
+        )
+        var candidates: [AXUIElement] = []
+        if let focused = axElementValue(attributes[kAXFocusedWindowAttribute]) {
+            candidates.append(focused)
+        }
+        if let main = axElementValue(attributes[kAXMainWindowAttribute]) {
+            candidates.append(main)
+        }
+        if let list = attributes[kAXWindowsAttribute] as? [AXUIElement] {
+            candidates.append(contentsOf: list)
+        }
         var windows: [AXUIElement] = []
-        for window in [
-            axElement(applicationElement, attribute: kAXFocusedWindowAttribute),
-            axElement(applicationElement, attribute: kAXMainWindowAttribute),
-        ].compactMap({ $0 }) + axElements(applicationElement, attribute: kAXWindowsAttribute) {
+        windows.reserveCapacity(candidates.count)
+        for window in candidates {
             if !windows.contains(where: { CFEqual($0, window) }) {
                 windows.append(window)
             }
@@ -27,12 +55,17 @@ extension KeyboardInjector {
         return windows
     }
 
+    private static func axElementValue(_ raw: Any?) -> AXUIElement? {
+        guard let value = raw else { return nil }
+        let cfValue = value as CFTypeRef
+        guard CFGetTypeID(cfValue) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(cfValue, to: AXUIElement.self)
+    }
+
     /// Roles whose children only decorate a control or render message content.
     /// Integrated composers are editing controls, never descendants of these leaves.
     static func isIntegratedScanLeaf(_ role: String) -> Bool {
-        ["AXStaticText", "AXImage", "AXListMarker", "AXButton", "AXPopUpButton",
-         "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXSlider",
-         "AXProgressIndicator"].contains(role)
+        integratedScanLeafRoles.contains(role)
     }
 
     static func accessibilityTextCandidates(
@@ -433,14 +466,13 @@ extension KeyboardInjector {
     }
 
     static func axSemanticText(_ element: AXUIElement) -> String {
-        [
-            axString(element, attribute: kAXIdentifierAttribute),
-            axString(element, attribute: kAXTitleAttribute),
-            axString(element, attribute: kAXDescriptionAttribute),
-            axString(element, attribute: kAXHelpAttribute),
-            axString(element, attribute: kAXPlaceholderValueAttribute),
-        ]
-        .filter { !$0.isEmpty }
-        .joined(separator: " ")
+        let attributes = AccessibilityMessaging.attributes(
+            element,
+            keys: semanticTextAttributeKeys
+        )
+        return semanticTextAttributeKeys
+            .compactMap { attributes[$0] as? String }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 }
