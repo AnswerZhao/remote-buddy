@@ -260,13 +260,7 @@ struct LocalizationSnapshot {
     }
 
     private func bundle(for localizationIdentifier: String) -> Bundle? {
-        guard let path = resourceBundle.path(
-            forResource: localizationIdentifier,
-            ofType: "lproj"
-        ) else {
-            return nil
-        }
-        return Bundle(path: path)
+        LocalizationBundleCache.bundle(for: localizationIdentifier, in: resourceBundle)
     }
 
     static func resolvedLocale(
@@ -286,5 +280,47 @@ struct LocalizationSnapshot {
             ).first ?? AppLanguage.english.rawValue
             return Locale(identifier: preferredLocalization)
         }
+    }
+}
+
+private enum LocalizationBundleCache {
+    private struct CacheKey: Hashable {
+        let bundleID: ObjectIdentifier
+        let localization: String
+    }
+
+    private struct Entry {
+        weak var parent: Bundle?
+        let bundle: Bundle?
+    }
+
+    private static let lock = NSLock()
+    private static var entries: [CacheKey: Entry] = [:]
+
+    static func bundle(for localizationIdentifier: String, in resourceBundle: Bundle) -> Bundle? {
+        let key = CacheKey(
+            bundleID: ObjectIdentifier(resourceBundle),
+            localization: localizationIdentifier
+        )
+        lock.lock()
+        if let cached = entries[key], cached.parent === resourceBundle {
+            lock.unlock()
+            return cached.bundle
+        }
+        lock.unlock()
+
+        let resolved: Bundle?
+        if let path = resourceBundle.path(
+            forResource: localizationIdentifier,
+            ofType: "lproj"
+        ) {
+            resolved = Bundle(path: path)
+        } else {
+            resolved = nil
+        }
+        lock.lock()
+        entries[key] = Entry(parent: resourceBundle, bundle: resolved)
+        lock.unlock()
+        return resolved
     }
 }
