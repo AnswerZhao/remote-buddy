@@ -172,17 +172,32 @@ final class IMAADPCMDecoder {
 final class PCMPostprocessor {
     private var previous: Int?
     private var preceding: Int?
+    private var cachedGainDB: Double?
+    private var cachedLinearGain: Double = 1.0
 
     func reset() {
         previous = nil
         preceding = nil
     }
 
+    private func linearGain(for gainDB: Double) -> Double {
+        let finiteGainDB = gainDB.isFinite ? gainDB : 0
+        if cachedGainDB == finiteGainDB {
+            return cachedLinearGain
+        }
+        let gain = pow(10.0, min(24.0, max(-24.0, finiteGainDB)) / 20.0)
+        cachedGainDB = finiteGainDB
+        cachedLinearGain = gain
+        return gain
+    }
+
     // Causal binomial FIR, with one-sample delay. History crosses BLE frame boundaries.
     func process(_ input: [Int16], gainDB: Double) -> [Int16] {
-        let finiteGainDB = gainDB.isFinite ? gainDB : 0
-        let gain = pow(10.0, min(24.0, max(-24.0, finiteGainDB)) / 20.0)
-        return input.map { sample in
+        guard !input.isEmpty else { return [] }
+        let gain = linearGain(for: gainDB)
+        var output: [Int16] = []
+        output.reserveCapacity(input.count)
+        for sample in input {
             let value = Int(sample)
             let last = previous ?? value
             let beforeLast = preceding ?? last
@@ -190,8 +205,9 @@ final class PCMPostprocessor {
             preceding = last
             previous = value
             let scaled = Int((Double(filtered) * gain).rounded())
-            return Int16(min(32_767, max(-32_768, scaled)))
+            output.append(Int16(min(32_767, max(-32_768, scaled))))
         }
+        return output
     }
 }
 
@@ -310,9 +326,11 @@ struct FrameAccumulator {
         guard ATVVProtocol.supportsFrameSize(frameSize) else { return [] }
         pending.append(data)
         guard pending.count >= frameSize else { return [] }
+        let frameCount = pending.count / frameSize
         var frames: [Data] = []
+        frames.reserveCapacity(frameCount)
         var offset = pending.startIndex
-        while pending.endIndex - offset >= frameSize {
+        for _ in 0..<frameCount {
             let end = offset + frameSize
             frames.append(pending.subdata(in: offset..<end))
             offset = end

@@ -23,9 +23,19 @@ enum VoicePlaybackQueueCapacity {
     }
 
     static func chunks(_ samples: [Int16]) -> [[Int16]] {
-        stride(from: 0, to: samples.count, by: maximumChunkSamples).map {
-            Array(samples[$0..<min(samples.count, $0 + maximumChunkSamples)])
+        guard !samples.isEmpty else { return [] }
+        if samples.count <= maximumChunkSamples {
+            return [samples]
         }
+        var result: [[Int16]] = []
+        result.reserveCapacity((samples.count + maximumChunkSamples - 1) / maximumChunkSamples)
+        var offset = 0
+        while offset < samples.count {
+            let end = min(samples.count, offset + maximumChunkSamples)
+            result.append(Array(samples[offset..<end]))
+            offset = end
+        }
+        return result
     }
 }
 
