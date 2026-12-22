@@ -24,6 +24,7 @@ extension AppSettings {
                 saveButtonMappings()
             }
         }
+        preservedUnknownRemoteProfileObjects.removeAll { $0.id == profileID.uuidString.lowercased() }
         remoteDeviceProfiles.removeAll { $0.id == profileID }
         if isOnboardingComplete {
             synchronizeOnboardingRemoteWithSelectedProfile()

@@ -440,18 +440,9 @@ struct RuntimeBoundaryTests {
         let defaults = values()
         let chromecastID = UUID()
         let futureID = UUID()
+        // Future entry intentionally placed before known entry to verify order and selection preservation.
         let profilesJSON = """
         [
-          {
-            "id": "\(chromecastID.uuidString)",
-            "model": "chromecast_voice_remote",
-            "customName": "Living Room",
-            "mappings": {
-              "buttonBindings": { "right": "commandCopy" },
-              "buttonShortcuts": {},
-              "secondaryButtonBindings": {}
-            }
-          },
           {
             "id": "\(futureID.uuidString)",
             "model": "future_remote_v9",
@@ -461,38 +452,51 @@ struct RuntimeBoundaryTests {
               "buttonShortcuts": {},
               "secondaryButtonBindings": {}
             }
+          },
+          {
+            "id": "\(chromecastID.uuidString)",
+            "model": "chromecast_voice_remote",
+            "customName": "Living Room",
+            "mappings": {
+              "buttonBindings": { "right": "commandCopy" },
+              "buttonShortcuts": {},
+              "secondaryButtonBindings": {}
+            }
           }
         ]
         """
         defaults.set(Data(profilesJSON.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
-        defaults.set(chromecastID.uuidString, forKey: AppSettings.Keys.selectedRemoteProfileID)
+        defaults.set(futureID.uuidString, forKey: AppSettings.Keys.selectedRemoteProfileID)
 
         let settings = AppSettings(defaults: defaults)
         #expect(settings.corruptedSettingKeys.isEmpty)
         #expect(settings.remoteDeviceProfiles.count == 1)
         #expect(settings.remoteDeviceProfiles[0].id == chromecastID)
+        #expect(settings.selectedRemoteProfileID == chromecastID)
+        #expect(defaults.string(forKey: AppSettings.Keys.selectedRemoteProfileID) == futureID.uuidString)
         #expect(settings.configuredBaseAction(for: .right, trigger: .singleClick, profileID: chromecastID).action == .commandCopy)
 
-        // Modifying and saving a known profile must keep the unknown-model entry intact.
-        settings.setAction(.commandPaste, for: .right)
+        // Deferred save via withMappingEdit must preserve both entries in their original order.
+        settings.withMappingEdit {
+            settings.setAction(.commandPaste, for: .right)
+        }
         let savedData = try #require(defaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles))
         let savedArray = try #require(try JSONSerialization.jsonObject(with: savedData) as? [[String: Any]])
         #expect(savedArray.count == 2)
-        let savedChromecast = try #require(savedArray.first { ($0["id"] as? String) == chromecastID.uuidString })
-        let savedChromecastMappings = try #require(savedChromecast["mappings"] as? [String: Any])
+        #expect(savedArray[0]["id"] as? String == futureID.uuidString)
+        #expect(savedArray[0]["model"] as? String == "future_remote_v9")
+        #expect(savedArray[0]["customName"] as? String == "Future Remote")
+        #expect(savedArray[1]["id"] as? String == chromecastID.uuidString)
+        let savedChromecastMappings = try #require(savedArray[1]["mappings"] as? [String: Any])
         let savedChromecastBindings = try #require(savedChromecastMappings["buttonBindings"] as? [String: String])
         #expect(savedChromecastBindings["right"] == ButtonAction.commandPaste.rawValue)
-
-        let savedFuture = try #require(savedArray.first { ($0["id"] as? String) == futureID.uuidString })
-        #expect(savedFuture["model"] as? String == "future_remote_v9")
-        #expect(savedFuture["customName"] as? String == "Future Remote")
 
         let reloaded = AppSettings(defaults: defaults)
         #expect(reloaded.corruptedSettingKeys.isEmpty)
         #expect(reloaded.remoteDeviceProfiles.count == 1)
         #expect(reloaded.configuredBaseAction(for: .right, trigger: .singleClick, profileID: chromecastID).action == .commandPaste)
 
-        // An array containing only an unknown-model profile must not be wiped on load or when adding a known remote.
+        // An array containing only an unknown-model profile must not wipe data or selection on load.
         let futureOnlyDefaults = values()
         let futureOnlyJSON = """
         [
@@ -509,10 +513,12 @@ struct RuntimeBoundaryTests {
         ]
         """
         futureOnlyDefaults.set(Data(futureOnlyJSON.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
+        futureOnlyDefaults.set(futureID.uuidString, forKey: AppSettings.Keys.selectedRemoteProfileID)
         let futureOnlySettings = AppSettings(defaults: futureOnlyDefaults)
         #expect(futureOnlySettings.corruptedSettingKeys.isEmpty)
         #expect(futureOnlySettings.remoteDeviceProfiles.isEmpty)
         #expect(futureOnlyDefaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles) != nil)
+        #expect(futureOnlyDefaults.string(forKey: AppSettings.Keys.selectedRemoteProfileID) == futureID.uuidString)
 
         let addedID = futureOnlySettings.registerBluetoothRemote(identifier: UUID(), model: .chromecastVoiceRemote)
         let futureOnlySavedData = try #require(futureOnlyDefaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles))
@@ -521,8 +527,101 @@ struct RuntimeBoundaryTests {
         #expect(futureOnlySavedArray.contains { ($0["id"] as? String) == addedID.uuidString })
         #expect(futureOnlySavedArray.contains { ($0["id"] as? String) == futureID.uuidString && ($0["model"] as? String) == "future_remote_v9" })
 
-        // Truly corrupt non-JSON data and garbage arrays must still clear the key and record it as corrupted.
-        for badPayload in ["not json", "[123, \"bad\"]"] {
+        // Same-ID different-model entries (differing only in UUID case) must not resurrect on delete.
+        let sharedID = UUID()
+        let conflictDefaults = values()
+        let conflictJSON = """
+        [
+          {
+            "id": "\(sharedID.uuidString.uppercased())",
+            "model": "chromecast_voice_remote",
+            "customName": "Known",
+            "mappings": {
+              "buttonBindings": { "ok": "returnKey" },
+              "buttonShortcuts": {},
+              "secondaryButtonBindings": {}
+            }
+          },
+          {
+            "id": "\(sharedID.uuidString.lowercased())",
+            "model": "future_remote_v9",
+            "customName": "Newer Model Same ID",
+            "mappings": {
+              "buttonBindings": { "ok": "returnKey" },
+              "buttonShortcuts": {},
+              "secondaryButtonBindings": {}
+            }
+          }
+        ]
+        """
+        conflictDefaults.set(Data(conflictJSON.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
+        let conflictSettings = AppSettings(defaults: conflictDefaults)
+        #expect(conflictSettings.corruptedSettingKeys.isEmpty)
+        #expect(conflictSettings.remoteDeviceProfiles.count == 1)
+        #expect(conflictSettings.preservedUnknownRemoteProfileObjects.isEmpty)
+        conflictSettings.setAction(.commandCopy, for: .right)
+        let conflictSavedData = try #require(conflictDefaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles))
+        let conflictSavedArray = try #require(try JSONSerialization.jsonObject(with: conflictSavedData) as? [[String: Any]])
+        #expect(conflictSavedArray.count == 1)
+        #expect(conflictSettings.removeRemoteProfile(sharedID))
+        let afterDeleteData = try #require(conflictDefaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles))
+        let afterDeleteArray = try #require(try JSONSerialization.jsonObject(with: afterDeleteData) as? [[String: Any]])
+        #expect(afterDeleteArray.isEmpty)
+
+        // Replacing a preserved future entry by inserting a known profile with the same ID also prevents resurrection.
+        let replaceDefaults = values()
+        replaceDefaults.set(Data(futureOnlyJSON.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
+        let replaceSettings = AppSettings(defaults: replaceDefaults)
+        #expect(replaceSettings.preservedUnknownRemoteProfileObjects.count == 1)
+        let replacementProfile = RemoteDeviceProfile(
+            id: futureID,
+            model: .chromecastVoiceRemote,
+            customName: "Replaced",
+            mappings: AppSettings.defaultMappings(for: .chromecastVoiceRemote)
+        )
+        replaceSettings.remoteDeviceProfiles = [replacementProfile]
+        #expect(replaceSettings.preservedUnknownRemoteProfileObjects.isEmpty)
+        #expect(replaceSettings.removeRemoteProfile(futureID))
+        let afterReplaceDeleteData = try #require(replaceDefaults.data(forKey: AppSettings.Keys.remoteDeviceProfiles))
+        let afterReplaceDeleteArray = try #require(try JSONSerialization.jsonObject(with: afterReplaceDeleteData) as? [[String: Any]])
+        #expect(afterReplaceDeleteArray.isEmpty)
+
+        // Mixed array with corrupt elements keeps valid known + future profiles and drops garbage entries.
+        let partialCorruptDefaults = values()
+        let partialCorruptJSON = """
+        [
+          {
+            "id": "\(futureID.uuidString)",
+            "model": "future_remote_v9",
+            "customName": "Future Remote",
+            "mappings": {
+              "buttonBindings": { "ok": "returnKey" },
+              "buttonShortcuts": {},
+              "secondaryButtonBindings": {}
+            }
+          },
+          123,
+          { "bad": true },
+          {
+            "id": "\(chromecastID.uuidString)",
+            "model": "chromecast_voice_remote",
+            "customName": "Living Room",
+            "mappings": {
+              "buttonBindings": { "right": "commandCopy" },
+              "buttonShortcuts": {},
+              "secondaryButtonBindings": {}
+            }
+          }
+        ]
+        """
+        partialCorruptDefaults.set(Data(partialCorruptJSON.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
+        let partialCorruptSettings = AppSettings(defaults: partialCorruptDefaults)
+        #expect(partialCorruptSettings.corruptedSettingKeys.isEmpty)
+        #expect(partialCorruptSettings.remoteDeviceProfiles.count == 1)
+        #expect(partialCorruptSettings.preservedUnknownRemoteProfileObjects.count == 1)
+
+        // Truly corrupt non-JSON data, garbage arrays, and missing-key arrays still clear and report corruption.
+        for badPayload in ["not json", "[123, \"bad\"]", "[{\"customName\": \"No ID\"}]"] {
             let corruptDefaults = values()
             corruptDefaults.set(Data(badPayload.utf8), forKey: AppSettings.Keys.remoteDeviceProfiles)
             let corruptSettings = AppSettings(defaults: corruptDefaults)

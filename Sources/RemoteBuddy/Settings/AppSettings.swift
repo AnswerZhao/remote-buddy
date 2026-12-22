@@ -254,8 +254,20 @@ final class AppSettings: ObservableObject {
         didSet { saveRemoteDeviceProfiles() }
     }
 
+    /// Raw JSON entries for remote profiles saved by a newer app version (for example,
+    /// containing an unknown `RemoteModel` raw value). Preserved across saves so running an
+    /// older build does not wipe either known remotes or the newer build's profiles.
+    var preservedUnknownRemoteProfileObjects: [PreservedUnknownRemoteProfile] = []
+
+    /// Prevents `init`'s fallback selection from overwriting a persisted selection that
+    /// points to a preserved future-model profile.
+    private var suppressSelectedProfilePersistence = false
+
     @Published var selectedRemoteProfileID: UUID? {
-        didSet { defaults.set(selectedRemoteProfileID?.uuidString, forKey: Keys.selectedRemoteProfileID) }
+        didSet {
+            guard !suppressSelectedProfilePersistence else { return }
+            defaults.set(selectedRemoteProfileID?.uuidString, forKey: Keys.selectedRemoteProfileID)
+        }
     }
 
     @Published var applicationLanguage: AppLanguage {
@@ -357,9 +369,9 @@ final class AppSettings: ObservableObject {
     }
 
     private(set) var isLoadingRemoteProfile = false
-    private var isEditingMappings = false
+    var isEditingMappings = false
     private var mappingNeedsPersistence = false
-    private var profilesNeedPersistence = false
+    var profilesNeedPersistence = false
 
     func withLoadingRemoteProfile<T>(_ block: () throws -> T) rethrows -> T {
         isLoadingRemoteProfile = true
@@ -388,41 +400,6 @@ final class AppSettings: ObservableObject {
             mappingNeedsPersistence = true
         } else {
             saveButtonMappings()
-        }
-    }
-
-    /// Raw JSON dictionaries for remote profiles saved by a newer app version (for example,
-    /// containing an unknown `RemoteModel` raw value). Preserved across saves so running an
-    /// older build does not wipe either known remotes or the newer build's profiles.
-    private var preservedUnknownRemoteProfileObjects: [[String: Any]] = []
-
-    func saveRemoteDeviceProfiles() {
-        if isEditingMappings {
-            profilesNeedPersistence = true
-        } else if preservedUnknownRemoteProfileObjects.isEmpty {
-            encodeAndSave(remoteDeviceProfiles, forKey: Keys.remoteDeviceProfiles)
-        } else {
-            do {
-                let encodedKnown = try JSONEncoder().encode(remoteDeviceProfiles)
-                guard var combined = try JSONSerialization.jsonObject(with: encodedKnown) as? [Any] else {
-                    throw CocoaError(.coderReadCorrupt)
-                }
-                let knownIDs = Set(remoteDeviceProfiles.map { $0.id.uuidString.lowercased() })
-                for preserved in preservedUnknownRemoteProfileObjects {
-                    if let rawID = preserved["id"] as? String, knownIDs.contains(rawID.lowercased()) {
-                        continue
-                    }
-                    combined.append(preserved)
-                }
-                let combinedData = try JSONSerialization.data(withJSONObject: combined)
-                defaults.set(combinedData, forKey: Keys.remoteDeviceProfiles)
-                clearPersistenceFailure(forKey: Keys.remoteDeviceProfiles)
-            } catch {
-                AppLogger.shared.write(
-                    "SETTINGS ERROR save failed for \(Keys.remoteDeviceProfiles): \(Self.describeEncodingError(error))"
-                )
-                recordPersistenceFailure(forKey: Keys.remoteDeviceProfiles)
-            }
         }
     }
 
@@ -561,56 +538,6 @@ final class AppSettings: ObservableObject {
             )
             return nil
         }
-    }
-
-    private static func decodeRemoteDeviceProfiles(
-        from defaults: UserDefaults,
-        corrupted: inout [String]
-    ) -> (profiles: [RemoteDeviceProfile], preserved: [[String: Any]]) {
-        guard let data = defaults.data(forKey: Keys.remoteDeviceProfiles) else {
-            return ([], [])
-        }
-        let decoder = JSONDecoder()
-        if let decoded = try? decoder.decode([RemoteDeviceProfile].self, from: data) {
-            return (decoded, [])
-        }
-        guard let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
-            defaults.removeObject(forKey: Keys.remoteDeviceProfiles)
-            corrupted.append(Keys.remoteDeviceProfiles)
-            AppLogger.shared.write(
-                "SETTINGS decode_failed category=\(diagnosticSettingCategory(Keys.remoteDeviceProfiles)) " +
-                "bytes=\(data.count) reason=data_corrupted"
-            )
-            return ([], [])
-        }
-        var decodedProfiles: [RemoteDeviceProfile] = []
-        var preserved: [[String: Any]] = []
-        for element in rawArray {
-            if JSONSerialization.isValidJSONObject(element),
-               let elementData = try? JSONSerialization.data(withJSONObject: element),
-               let profile = try? decoder.decode(RemoteDeviceProfile.self, from: elementData) {
-                decodedProfiles.append(profile)
-            } else if let dict = element as? [String: Any],
-                      dict["id"] is String,
-                      dict["model"] is String {
-                preserved.append(dict)
-            }
-        }
-        if decodedProfiles.isEmpty && preserved.isEmpty && !rawArray.isEmpty {
-            defaults.removeObject(forKey: Keys.remoteDeviceProfiles)
-            corrupted.append(Keys.remoteDeviceProfiles)
-            AppLogger.shared.write(
-                "SETTINGS decode_failed category=\(diagnosticSettingCategory(Keys.remoteDeviceProfiles)) " +
-                "bytes=\(data.count) reason=data_corrupted"
-            )
-            return ([], [])
-        }
-        if !preserved.isEmpty {
-            AppLogger.shared.write(
-                "SETTINGS preserved_unknown_remote_profiles decoded=\(decodedProfiles.count) preserved=\(preserved.count)"
-            )
-        }
-        return (decodedProfiles, preserved)
     }
 
     static func diagnosticSettingCategory(_ key: String) -> String {
@@ -764,9 +691,16 @@ final class AppSettings: ObservableObject {
             remoteDeviceProfiles = profiles
             AppLogger.shared.write("SETTINGS loaded category=remote_profiles count=\(profiles.count)")
             let savedID = defaults.string(forKey: Keys.selectedRemoteProfileID).flatMap(UUID.init(uuidString:))
-            selectedRemoteProfileID = remoteDeviceProfiles.contains(where: { $0.id == savedID })
-                ? savedID
-                : remoteDeviceProfiles.first?.id
+            let savedIDIsPreserved = savedID.map { id in
+                loadedProfiles.preserved.contains { $0.id == id.uuidString.lowercased() }
+            } ?? false
+            if remoteDeviceProfiles.contains(where: { $0.id == savedID }) {
+                selectedRemoteProfileID = savedID
+            } else {
+                suppressSelectedProfilePersistence = savedIDIsPreserved
+                defer { suppressSelectedProfilePersistence = false }
+                selectedRemoteProfileID = remoteDeviceProfiles.first?.id
+            }
             if let selectedRemoteProfileID,
                let selected = remoteDeviceProfiles.first(where: { $0.id == selectedRemoteProfileID }) {
                 if let storedGain = selected.gainDB, storedGain.isFinite, (0...24).contains(storedGain) { gainDB = storedGain }
